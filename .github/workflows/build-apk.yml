@@ -1,0 +1,167 @@
+name: Build Quest APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-site:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Prepare website files
+        run: |
+          test -f index.html
+          test -f manifest.webmanifest
+          test -f icon-512.png
+          mkdir -p _site
+          cp index.html manifest.webmanifest icon-192.png icon-512.png .nojekyll _site/
+
+      - name: Upload website
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy website
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  build-apk:
+    runs-on: ubuntu-latest
+    needs: deploy-site
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Meta Quest Bubblewrap
+        run: npm install --global @meta-quest/bubblewrap-cli
+
+      - name: Configure Bubblewrap SDK paths
+        run: |
+          mkdir -p "$HOME/.bubblewrap"
+          cat > "$HOME/.bubblewrap/config.json" <<JSON
+          {"jdkPath": "$JAVA_HOME", "androidSdkPath": "$ANDROID_HOME"}
+          JSON
+
+      - name: Create TWA manifest
+        env:
+          REPOSITORY_OWNER: ${{ github.repository_owner }}
+          REPOSITORY_NAME: ${{ github.event.repository.name }}
+        run: |
+          OWNER=$(printf '%s' "$REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          REPO="$REPOSITORY_NAME"
+          HOST="$OWNER.github.io"
+          if [ "$REPO" = "$HOST" ]; then BASE=""; else BASE="/$REPO"; fi
+          URL="https://$HOST$BASE"
+          PKG="com.${OWNER//[^a-z0-9]/}.monketag"
+          mkdir -p build
+          cat > build/twa-manifest.json <<JSON
+          {
+            "packageId": "$PKG",
+            "host": "$HOST",
+            "name": "Monke Tag VR",
+            "launcherName": "Monke Tag",
+            "display": "standalone",
+            "themeColor": "#2e7d32",
+            "themeColorDark": "#000000",
+            "navigationColor": "#000000",
+            "navigationColorDark": "#000000",
+            "navigationDividerColor": "#000000",
+            "navigationDividerColorDark": "#000000",
+            "backgroundColor": "#87ceeb",
+            "enableNotifications": false,
+            "startUrl": "$BASE/",
+            "iconUrl": "$URL/icon-512.png",
+            "maskableIconUrl": "$URL/icon-512.png",
+            "splashScreenFadeOutDuration": 300,
+            "signingKey": { "path": "./android.keystore", "alias": "android" },
+            "appVersionName": "1.0.$GITHUB_RUN_NUMBER",
+            "appVersionCode": $GITHUB_RUN_NUMBER,
+            "shortcuts": [],
+            "generatorApp": "bubblewrap-cli",
+            "webManifestUrl": "$URL/manifest.webmanifest",
+            "fallbackType": "customtabs",
+            "features": {},
+            "alphaDependencies": { "enabled": false },
+            "enableSiteSettingsShortcut": false,
+            "isChromeOSOnly": false,
+            "isMetaQuest": true,
+            "horizonOSAppMode": "immersive",
+            "fullScopeUrl": "$URL/",
+            "minSdkVersion": 23,
+            "orientation": "default",
+            "fingerprints": [],
+            "additionalTrustedOrigins": [],
+            "retainedBundles": []
+          }
+          JSON
+          cat build/twa-manifest.json
+
+      - name: Generate Android project
+        working-directory: build
+        run: bubblewrap update --skipVersionUpgrade --manifest=.
+
+      - name: Create or restore signing key
+        working-directory: build
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > android.keystore
+            test -s android.keystore
+            PW="$KEYSTORE_PASSWORD"
+          else
+            echo "No signing-key secrets found; creating a temporary key for this build."
+            PW=$(openssl rand -hex 12)
+            keytool -genkeypair -v -keystore android.keystore -alias android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$PW" -keypass "$PW" -dname "CN=MonkeTag, O=Dev, C=US"
+          fi
+          echo "BUBBLEWRAP_KEYSTORE_PASSWORD=$PW" >> "$GITHUB_ENV"
+          echo "BUBBLEWRAP_KEY_PASSWORD=$PW" >> "$GITHUB_ENV"
+          keytool -list -keystore android.keystore -alias android -storepass "$PW"
+
+      - name: Build APK
+        working-directory: build
+        run: |
+          bubblewrap build --skipPwaValidation --manifest=.
+          test -f app-release-signed.apk
+          ls -lh app-release-signed.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: monke-tag-quest-apk
+          path: build/app-release-signed.apk
+          if-no-files-found: error
