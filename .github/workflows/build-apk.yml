@@ -5,9 +5,46 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
-  apk:
+  deploy-site:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Prepare website files
+        run: |
+          set -e
+          test -f index.html
+          test -f manifest.webmanifest
+          test -f icon-512.png
+          mkdir -p _site
+          cp index.html manifest.webmanifest icon-192.png icon-512.png .nojekyll _site/
+
+      - name: Upload website
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy website
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  build-apk:
+    runs-on: ubuntu-latest
+    needs: deploy-site
     steps:
       - uses: actions/checkout@v4
 
@@ -18,30 +55,62 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: '17'
 
-      - uses: android-actions/setup-android@v4
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK packages
+        run: |
+          set -e
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          sdkmanager --sdk_root="$ANDROID_HOME" --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+          yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+          test -d "$ANDROID_HOME/platform-tools"
+          test -d "$ANDROID_HOME/platforms/android-35"
+          test -d "$ANDROID_HOME/build-tools/35.0.0"
 
       - name: Install Meta Quest Bubblewrap
         run: npm install --global @meta-quest/bubblewrap-cli
 
-      - name: Point Bubblewrap at the JDK and Android SDK
+      - name: Configure Bubblewrap SDK paths
         run: |
-          mkdir -p ~/.bubblewrap
-          cat > ~/.bubblewrap/config.json <<JSON
-          {"jdkPath": "$JAVA_HOME", "androidSdkPath": "$ANDROID_HOME"}
-          JSON
+          mkdir -p "$HOME/.bubblewrap"
+          printf '{"jdkPath":"%s","androidSdkPath":"%s"}\n' "$JAVA_HOME" "$ANDROID_HOME" > "$HOME/.bubblewrap/config.json"
+          cat "$HOME/.bubblewrap/config.json"
 
-      - name: Create twa-manifest.json
+      - name: Wait for GitHub Pages
         run: |
-          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          REPO="${{ github.event.repository.name }}"
+          set -e
+          URL="https://${GITHUB_REPOSITORY_OWNER,,}.github.io/${GITHUB_REPOSITORY#*/}"
+          for i in $(seq 1 30); do
+            if curl -fsS "$URL/icon-512.png" -o /tmp/icon-512.png; then
+              echo "Pages icon is reachable: $URL/icon-512.png"
+              exit 0
+            fi
+            echo "Waiting for GitHub Pages... attempt $i/30"
+            sleep 10
+          done
+          echo "GitHub Pages icon did not become available. Check Settings > Pages."
+          exit 1
+
+      - name: Create TWA manifest
+        env:
+          REPOSITORY_OWNER: ${{ github.repository_owner }}
+          REPOSITORY_NAME: ${{ github.event.repository.name }}
+        run: |
+          set -e
+          OWNER=$(printf '%s' "$REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          REPO="$REPOSITORY_NAME"
           HOST="$OWNER.github.io"
           if [ "$REPO" = "$HOST" ]; then BASE=""; else BASE="/$REPO"; fi
           URL="https://$HOST$BASE"
           PKG="com.${OWNER//[^a-z0-9]/}.monketag"
-          mkdir -p build && cd build
-          cat > twa-manifest.json <<JSON
+          mkdir -p build
+          cat > build/twa-manifest.json <<JSON
           {
             "packageId": "$PKG",
             "host": "$HOST",
@@ -81,39 +150,43 @@ jobs:
             "retainedBundles": []
           }
           JSON
-          cat twa-manifest.json
+          cat build/twa-manifest.json
 
-      - name: Signing key
+      - name: Create or restore signing key
         working-directory: build
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
         run: |
+          set -e
           if [ -n "$KEYSTORE_B64" ]; then
             echo "$KEYSTORE_B64" | base64 -d > android.keystore
-            echo "BUBBLEWRAP_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> $GITHUB_ENV
-            echo "BUBBLEWRAP_KEY_PASSWORD=$KEYSTORE_PASSWORD" >> $GITHUB_ENV
+            test -s android.keystore
+            PW="$KEYSTORE_PASSWORD"
           else
-            echo "No KEYSTORE secrets set: making a throwaway key for this run."
+            echo "No signing-key secrets found; creating a temporary key for this build."
             PW=$(openssl rand -hex 12)
             keytool -genkeypair -v -keystore android.keystore -alias android \
               -keyalg RSA -keysize 2048 -validity 10000 \
               -storepass "$PW" -keypass "$PW" -dname "CN=MonkeTag, O=Dev, C=US"
-            echo "BUBBLEWRAP_KEYSTORE_PASSWORD=$PW" >> $GITHUB_ENV
-            echo "BUBBLEWRAP_KEY_PASSWORD=$PW" >> $GITHUB_ENV
           fi
-          keytool -list -v -keystore android.keystore -alias android \
-            -storepass "$(grep BUBBLEWRAP_KEYSTORE_PASSWORD $GITHUB_ENV | cut -d= -f2)" | grep SHA256
+          echo "BUBBLEWRAP_KEYSTORE_PASSWORD=$PW" >> "$GITHUB_ENV"
+          echo "BUBBLEWRAP_KEY_PASSWORD=$PW" >> "$GITHUB_ENV"
+          keytool -list -keystore android.keystore -alias android -storepass "$PW"
+
+      - name: Generate Android project
+        working-directory: build
+        run: bubblewrap update --skipVersionUpgrade
 
       - name: Build APK
         working-directory: build
         run: |
-          yes | bubblewrap update --skipVersionUpgrade || true
-          yes | bubblewrap build --skipPwaValidation || true
-          ls -la
+          bubblewrap build --skipPwaValidation
           test -f app-release-signed.apk
+          ls -lh app-release-signed.apk
 
       - uses: actions/upload-artifact@v4
         with:
           name: monke-tag-quest-apk
           path: build/app-release-signed.apk
+          if-no-files-found: error
