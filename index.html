@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Monke Tag VR</title>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#2e7d32">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #87ceeb; font-family: sans-serif; }
+  #ui { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+        gap: 14px; color: #fff; text-align: center; padding: 20px; pointer-events: none; text-shadow: 0 2px 6px #0008; }
+  #ui h1 { margin: 0; font-size: 40px; }
+  #ui p { margin: 0; max-width: 460px; font-size: 16px; }
+  #enter { pointer-events: auto; padding: 16px 32px; font-size: 22px; border: 0; border-radius: 14px;
+           background: #2e7d32; color: #fff; cursor: pointer; }
+  #enter:disabled { background: #777; }
+</style>
+</head>
+<body>
+<div id="ui">
+  <h1>🐵 Monke Tag VR</h1>
+  <p>Swing your arms and push off the ground and walls to move. Touch the monkeys to tag them. Tag them all to start the next round.</p>
+  <button id="enter" disabled>Checking VR…</button>
+  <p id="note"></p>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+(() => {
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  let seed = 7;
+  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+
+  // ---------- Scene ----------
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x87ceeb);
+  scene.fog = new THREE.Fog(0x87ceeb, 25, 100);
+  const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 250);
+  const rig = new THREE.Group();
+  rig.add(camera);
+  camera.position.set(0, 1.6, 0);
+  scene.add(rig);
+
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(devicePixelRatio);
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.xr.enabled = true;
+  renderer.xr.setReferenceSpaceType('local-floor');
+  document.body.appendChild(renderer.domElement);
+  addEventListener('resize', () => {
+    camera.aspect = innerWidth / innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(innerWidth, innerHeight);
+  });
+
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x557755, 0.9));
+  const sun = new THREE.DirectionalLight(0xffffff, 0.6);
+  sun.position.set(10, 20, 5);
+  scene.add(sun);
+
+  // ---------- World (axis-aligned boxes) ----------
+  const boxes = [];
+  function addBox(x, y, z, w, h, d, color) {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshLambertMaterial({ color }));
+    m.position.set(x, y + h / 2, z);
+    scene.add(m);
+    boxes.push({
+      min: new THREE.Vector3(x - w / 2, y, z - d / 2),
+      max: new THREE.Vector3(x + w / 2, y + h, z + d / 2)
+    });
+  }
+  // ground
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), new THREE.MeshLambertMaterial({ color: 0x4c9a3a }));
+  ground.rotation.x = -Math.PI / 2;
+  scene.add(ground);
+  boxes.push({ min: new THREE.Vector3(-200, -10, -200), max: new THREE.Vector3(200, 0, 200) });
+  // arena walls
+  const W = 40;
+  addBox(0, 0, -W, 2 * W, 12, 1, 0x6d4c41);
+  addBox(0, 0, W, 2 * W, 12, 1, 0x6d4c41);
+  addBox(-W, 0, 0, 1, 12, 2 * W, 0x6d4c41);
+  addBox(W, 0, 0, 1, 12, 2 * W, 0x6d4c41);
+  // pillars / blocks / floating platforms
+  const palette = [0x8d6e63, 0x795548, 0x9e9e9e, 0x607d8b, 0xa1887f];
+  for (let i = 0; i < 45; i++) {
+    const x = (rnd() - 0.5) * 70, z = (rnd() - 0.5) * 70;
+    if (Math.abs(x) < 5 && Math.abs(z) < 5) continue;
+    addBox(x, 0, z, 1 + rnd() * 3, 0.6 + rnd() * 5, 1 + rnd() * 3, palette[i % palette.length]);
+  }
+  for (let i = 0; i < 18; i++) {
+    const x = (rnd() - 0.5) * 66, z = (rnd() - 0.5) * 66;
+    if (Math.abs(x) < 4 && Math.abs(z) < 4) continue;
+    addBox(x, 3 + rnd() * 5, z, 2 + rnd() * 3, 0.4, 2 + rnd() * 3, 0x66bb6a);
+  }
+
+  // sphere vs. all boxes. Returns push-out vector (deepest hit) in `out`, or false.
+  function hitSphere(p, r, out) {
+    let bestPen = 0, bx = 0, by = 0, bz = 0, found = false;
+    for (const b of boxes) {
+      const cx = clamp(p.x, b.min.x, b.max.x), cy = clamp(p.y, b.min.y, b.max.y), cz = clamp(p.z, b.min.z, b.max.z);
+      const dx = p.x - cx, dy = p.y - cy, dz = p.z - cz;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 >= r * r) continue;
+      let nx, ny, nz, pen;
+      if (d2 > 1e-9) {
+        const d = Math.sqrt(d2);
+        nx = dx / d; ny = dy / d; nz = dz / d; pen = r - d;
+      } else { // centre inside the box: leave through the nearest face
+        const f = [p.x - b.min.x, b.max.x - p.x, p.y - b.min.y, b.max.y - p.y, p.z - b.min.z, b.max.z - p.z];
+        let k = 0; for (let i = 1; i < 6; i++) if (f[i] < f[k]) k = i;
+        nx = ny = nz = 0;
+        if (k === 0) nx = -1; else if (k === 1) nx = 1; else if (k === 2) ny = -1; else if (k === 3) ny = 1; else if (k === 4) nz = -1; else nz = 1;
+        pen = f[k] + r;
+      }
+      if (pen > bestPen) { bestPen = pen; bx = nx; by = ny; bz = nz; found = true; }
+    }
+    if (!found) return false;
+    out.set(bx, by, bz).multiplyScalar(bestPen);
+    return true;
+  }
+
+  // ---------- Hands ----------
+  const HR = 0.09; // hand collision radius
+  const hands = [0, 1].map(i => {
+    const grip = renderer.xr.getControllerGrip(i);
+    rig.add(grip);
+    grip.add(new THREE.Mesh(new THREE.SphereGeometry(HR, 16, 12),
+      new THREE.MeshLambertMaterial({ color: i ? 0xff5555 : 0x5599ff })));
+    return { grip, prev: new THREE.Vector3(), init: false, touch: false, world: new THREE.Vector3() };
+  });
+
+  // ---------- HUD ----------
+  const hc = document.createElement('canvas');
+  hc.width = 512; hc.height = 256;
+  const hctx = hc.getContext('2d');
+  const htex = new THREE.CanvasTexture(hc);
+  let score = 0, round = 1, banner = '';
+  function drawHud() {
+    hctx.fillStyle = '#102030';
+    hctx.fillRect(0, 0, 512, 256);
+    hctx.fillStyle = '#fff';
+    hctx.textAlign = 'center';
+    hctx.font = 'bold 56px sans-serif';
+    hctx.fillText('Tagged: ' + bots.filter(b => b.frozen > 0).length + ' / ' + bots.length, 256, 95);
+    hctx.font = '40px sans-serif';
+    hctx.fillText('Round ' + round + '   Score ' + score, 256, 160);
+    hctx.fillStyle = '#ffd54f';
+    hctx.font = 'bold 36px sans-serif';
+    hctx.fillText(banner, 256, 220);
+    htex.needsUpdate = true;
+  }
+  const hudMat = new THREE.MeshBasicMaterial({ map: htex, side: THREE.DoubleSide });
+  const board = new THREE.Mesh(new THREE.PlaneGeometry(2, 1), hudMat);
+  board.position.set(0, 2.4, -5);
+  scene.add(board);
+  const wrist = new THREE.Mesh(new THREE.PlaneGeometry(0.16, 0.08), hudMat);
+  wrist.rotation.x = -Math.PI / 2;
+  wrist.position.set(0, 0.09, 0.04);
+  hands[0].grip.add(wrist);
+
+  // ---------- Bots (monkeys to tag) ----------
+  const BR = 0.35;
+  const bots = [];
+  for (let i = 0; i < 6; i++) {
+    const m = new THREE.Group();
+    const bodyMat = new THREE.MeshLambertMaterial({ color: 0xff9800 });
+    m.add(new THREE.Mesh(new THREE.SphereGeometry(BR, 16, 12), bodyMat));
+    for (const s of [-1, 1]) {
+      const eye = new THREE.Mesh(new THREE.SphereGeometry(0.07, 8, 8), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+      eye.position.set(s * 0.12, 0.08, -0.29);
+      m.add(eye);
+    }
+    scene.add(m);
+    const a = rnd() * Math.PI * 2, r = 12 + rnd() * 22;
+    bots.push({ m, bodyMat, p: new THREE.Vector3(Math.cos(a) * r, 1, Math.sin(a) * r), v: new THREE.Vector3(), timer: rnd() * 2, frozen: 0, ground: false });
+  }
+  drawHud();
+
+  // ---------- Game state ----------
+  const vel = new THREE.Vector3();
+  const pushVel = new THREE.Vector3();
+  let wasTouch = false, bannerT = 0, allFrozenT = 0;
+  const JUMP = 1.25, MAXV = 9;
+  const out = new THREE.Vector3(), move = new THREE.Vector3(), hp = new THREE.Vector3(), tmp = new THREE.Vector3();
+
+  function resetPlayer() {
+    rig.position.set(0, 0, 0);
+    vel.set(0, 0, 0); pushVel.set(0, 0, 0); wasTouch = false;
+    hands.forEach(h => (h.init = false));
+  }
+
+  function updatePlayer(dt) {
+    move.set(0, 0, 0);
+    let touching = 0;
+    for (const h of hands) {
+      if (!h.grip.visible) { h.init = false; h.touch = false; continue; }
+      const local = h.grip.position;
+      if (!h.init) { h.prev.copy(local); h.init = true; }
+      h.world.copy(local).add(rig.position);
+      if (hitSphere(h.world, HR, out)) {
+        // hand is pressed into a surface: move the body opposite to the hand's motion
+        move.add(tmp.copy(h.prev).sub(local));
+        touching++;
+        h.touch = true;
+      } else h.touch = false;
+      h.prev.copy(local);
+    }
+
+    if (touching) {
+      if (!wasTouch) pushVel.set(0, 0, 0);
+      move.divideScalar(touching);
+      rig.position.add(move);
+      pushVel.lerp(tmp.copy(move).divideScalar(Math.max(dt, 0.001)), 0.4);
+      vel.set(0, 0, 0);
+      wasTouch = true;
+    } else {
+      if (wasTouch) { // let go: launch with the push velocity
+        vel.copy(pushVel).multiplyScalar(JUMP);
+        if (vel.length() > MAXV) vel.setLength(MAXV);
+        wasTouch = false;
+      }
+      vel.y -= 9.8 * dt;
+      rig.position.addScaledVector(vel, dt);
+    }
+
+    // body collision (head + feet) so you can stand on and bump into things
+    camera.getWorldPosition(hp);
+    const bodies = [[hp.clone(), 0.2], [new THREE.Vector3(hp.x, rig.position.y + 0.3, hp.z), 0.3]];
+    for (const [p, r] of bodies) {
+      p.y += 0; // positions already in world space
+      if (hitSphere(p, r, out)) {
+        rig.position.add(out);
+        const n = tmp.copy(out).normalize();
+        const into = vel.dot(n);
+        if (into < 0) vel.addScaledVector(n, -into);
+      }
+    }
+    rig.position.x = clamp(rig.position.x, -W + 1, W - 1);
+    rig.position.z = clamp(rig.position.z, -W + 1, W - 1);
+    if (rig.position.y < -5) resetPlayer();
+  }
+
+  function updateBots(dt) {
+    camera.getWorldPosition(hp);
+    for (const b of bots) {
+      if (b.frozen > 0) {
+        b.frozen -= dt;
+        b.v.x = b.v.z = 0;
+        b.bodyMat.color.setHex(0x42a5f5);
+      } else {
+        b.bodyMat.color.setHex(0xff9800);
+        b.timer -= dt;
+        if (b.ground && b.timer <= 0) {
+          let dx = b.p.x - hp.x, dz = b.p.z - hp.z;
+          const len = Math.hypot(dx, dz) || 1;
+          dx /= len; dz /= len;
+          const a = (rnd() - 0.5) * 1.6;
+          const ca = Math.cos(a), sa = Math.sin(a);
+          const sp = Math.min(3 + round * 0.4, 6.5);
+          b.v.x = (dx * ca - dz * sa) * sp;
+          b.v.z = (dx * sa + dz * ca) * sp;
+          b.v.y = 5 + rnd() * 1.5;
+          b.timer = 0.5 + rnd() * 0.8;
+        }
+      }
+      b.v.y -= 9.8 * dt;
+      b.p.addScaledVector(b.v, dt);
+      b.ground = false;
+      if (hitSphere(b.p, BR, out)) {
+        b.p.add(out);
+        const n = tmp.copy(out).normalize();
+        const into = b.v.dot(n);
+        if (into < 0) b.v.addScaledVector(n, -into);
+        if (n.y > 0.5) { b.ground = true; b.v.x *= 0.85; b.v.z *= 0.85; }
+      }
+      b.p.x = clamp(b.p.x, -W + 1.5, W - 1.5);
+      b.p.z = clamp(b.p.z, -W + 1.5, W - 1.5);
+      b.m.position.copy(b.p);
+      b.m.lookAt(hp.x, b.p.y, hp.z);
+    }
+  }
+
+  function checkTags(dt) {
+    if (!renderer.xr.isPresenting) return;
+    for (const b of bots) {
+      if (b.frozen > 0) continue;
+      for (const h of hands) {
+        if (!h.grip.visible) continue;
+        if (h.world.distanceTo(b.p) < BR + HR + 0.05) {
+          b.frozen = 6;
+          score++;
+          banner = 'Tagged!';
+          bannerT = 1.2;
+          drawHud();
+          break;
+        }
+      }
+    }
+    if (bots.every(b => b.frozen > 0)) {
+      allFrozenT += dt;
+      if (allFrozenT > 1.5) {
+        round++;
+        bots.forEach(b => (b.frozen = 0));
+        banner = 'Round ' + round + '!';
+        bannerT = 2;
+        allFrozenT = 0;
+        drawHud();
+      }
+    } else allFrozenT = 0;
+    if (bannerT > 0) {
+      bannerT -= dt;
+      if (bannerT <= 0) { banner = ''; drawHud(); }
+    }
+  }
+
+  // ---------- Loop ----------
+  const clock = new THREE.Clock();
+  let hudTimer = 0;
+  renderer.setAnimationLoop(() => {
+    const dt = Math.min(clock.getDelta(), 0.05);
+    if (renderer.xr.isPresenting) updatePlayer(dt);
+    updateBots(dt);
+    checkTags(dt);
+    hudTimer += dt;
+    if (hudTimer > 0.5) { hudTimer = 0; drawHud(); }
+    renderer.render(scene, camera);
+  });
+
+  // ---------- Enter VR ----------
+  const btn = document.getElementById('enter');
+  const note = document.getElementById('note');
+  const ui = document.getElementById('ui');
+  if (navigator.xr) {
+    navigator.xr.isSessionSupported('immersive-vr').then(ok => {
+      if (ok) { btn.disabled = false; btn.textContent = 'Enter VR'; }
+      else { btn.textContent = 'VR not available'; note.textContent = 'Open this page in the Quest Browser (needs HTTPS).'; }
+    }).catch(() => { btn.textContent = 'VR not available'; });
+  } else {
+    btn.textContent = 'VR not available';
+    note.textContent = 'This browser has no WebXR. Open the page in the Quest Browser.';
+  }
+  btn.addEventListener('click', async () => {
+    try {
+      const session = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor'] });
+      await renderer.xr.setSession(session);
+      resetPlayer();
+      ui.style.display = 'none';
+      session.addEventListener('end', () => { ui.style.display = 'flex'; camera.position.set(0, 1.6, 0); rig.position.set(0, 0, 0); });
+    } catch (e) {
+      note.textContent = 'Could not start VR: ' + e.message;
+    }
+  });
+})();
+</script>
+</body>
+</html>
